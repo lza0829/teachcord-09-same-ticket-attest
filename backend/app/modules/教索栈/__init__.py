@@ -5,14 +5,21 @@ import hashlib
 import time
 from typing import Any
 
+from app.modules import wp_crc_gate
+
 
 DDL = """
 CREATE TABLE IF NOT EXISTS 录点链 (
   点号 TEXT PRIMARY KEY,
+  段号 TEXT,
   臂号 TEXT NOT NULL,
   位姿摘要 TEXT NOT NULL,
   序 INTEGER NOT NULL,
-  态 TEXT NOT NULL
+  态 TEXT NOT NULL,
+  CRC证号 TEXT,
+  摘要指纹 TEXT,
+  封印态 TEXT NOT NULL DEFAULT '无',
+  封时 REAL
 );
 CREATE TABLE IF NOT EXISTS 回放轨 (
   轨号 TEXT PRIMARY KEY,
@@ -63,6 +70,8 @@ CREATE TABLE IF NOT EXISTS 半截脏 (
 def 初始化(c) -> None:
     c.executescript(DDL)
     c.commit()
+    # 航点段 CRC 封印：段侧列 + 段号唯一索引（单一权威线，见 wp_crc_gate）
+    wp_crc_gate.初始化(c)
 
 
 def _now() -> float:
@@ -103,15 +112,23 @@ def 灌一撮录点(c, 条数: int = 3) -> dict:
     for i in range(n):
         点号 = f"点-{int(ts)}-{i}"
         摘要 = _摘要(f"pose-{i}-{ts}")
-        c.execute(
-            "INSERT INTO 录点链(点号,臂号,位姿摘要,序,态) VALUES(?,?,?,?,?)",
-            (点号, "臂甲", 摘要, i + 1, "活"),
+        # 录点链主写：提交航点段与 CRC 封印同一行同窗完成（提交键内建封印）
+        封 = wp_crc_gate.提交航点段(
+            c,
+            段号=f"段-{int(ts)}-{i + 1:03d}",
+            臂号="臂甲",
+            位姿摘要=摘要,
+            序=i + 1,
+            点号=点号,
+            封时=ts,
         )
+        if not 封.get("ok"):
+            raise RuntimeError(f"录点段 CRC 封印失败闭：{封}")
         c.execute(
             "UPDATE 关节态 SET 当前摘要=?,更新时=? WHERE 臂号=?",
             (摘要, ts, "臂甲"),
         )
-        出.append({"点号": 点号, "序": i + 1})
+        出.append({"点号": 点号, "序": i + 1, "CRC证号": 封["CRC证号"]})
     c.commit()
     return {"ok": True, "行": 出}
 
@@ -125,6 +142,10 @@ def 开回放(c) -> dict:
     ).fetchone()[0]
     if 点 == 0:
         return {"ok": False, "错码": "无活录点"}
+    # CRC 封印闸：无封印/半写残/摘要漂/邻段串票一律失败闭，不得放成
+    闸 = wp_crc_gate.闸验回放(c, "臂甲")
+    if not 闸.get("ok"):
+        return {"ok": False, "错码": 闸["错码"], "段号": 闸.get("段号")}
     栏 = c.execute("SELECT 态 FROM 围栏区 WHERE 区号='区甲'").fetchone()
     if 栏 and 栏["态"] != "开":
         return {"ok": False, "错码": "围栏已封"}
@@ -182,6 +203,9 @@ def 教索核(c) -> dict:
     围栏开 = 围栏态 == "开"
     # 急停扳起时允许无放中；半截脏则未齐
     核对位 = "通过" if (not 半截脏 and 围栏开 and (急停松 or 放中 == 0)) else "未齐"
+    # 航点段 CRC 封印核证：教索核单列臂号/封印有无/段号/摘要指纹/CRC号
+    航CRC段册 = wp_crc_gate.段册核证(c)
+    CRC闸 = wp_crc_gate.闸验回放(c, "臂甲")
     return {
         "核对位": 核对位,
         "录点活": 活点,
@@ -191,6 +215,10 @@ def 教索核(c) -> dict:
         "半截脏": 半截脏,
         "急停松": 急停松,
         "围栏开": 围栏开,
+        "航CRC核对位": "通过" if CRC闸.get("ok") else "未齐",
+        "航CRC封印齐": bool(CRC闸.get("ok")),
+        "航CRC错码": CRC闸.get("错码", ""),
+        "航CRC段册": 航CRC段册,
     }
 
 
